@@ -1,0 +1,23 @@
+*.iml
+.gradle
+/local.properties
+/.idea/caches
+/.idea/libraries
+/.idea/modules.xml
+/.idea/workspace.xml
+/.idea/navEditor.xml
+/.idea/assetWizardSettings.xml
+.DS_Store
+/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+app/build
+skinview/build
+game-engine/build
+**/build/
+
+# Generated: Horizon native client and its preparer root (see app/build.gradle.kts)
+app/src/main/jniLibs/arm64-v8a/libmain.so
+app/src/main/assets/horizon-root.zip

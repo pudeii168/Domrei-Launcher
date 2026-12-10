@@ -1,0 +1,183 @@
+package com.domrei.launcher
+
+import android.content.Context
+import android.content.Intent
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowManager
+import com.domrei.gameengine.log.EngineLogManager
+import kotlin.math.roundToInt
+import com.domrei.launcher.minecraft.MinecraftInstanceManager
+import java.io.File
+import java.util.zip.ZipInputStream
+
+/**
+ * Starts a Horizon instance: Horizon's Rust client (`libmain.so`) is a `NativeActivity` that runs
+ * in this app's process, so the environment set here is what its `android_main` reads.
+ *
+ * The client takes `--resources`, `--game-dir`, `--home` and `--session-file` on the command line
+ * on desktop; Android starts it without arguments, so [com.domrei.launcher] passes them as the
+ * `HORIZON_*` variables instead. The client prepares its resources from the player's own Minecraft
+ * on first start (`horizon-prepare`, in-process) when [HORIZON_PREPARE_ROOT] and a Java runtime are
+ * present.
+ */
+internal object HorizonLauncher {
+    /** Horizon's pinned Java major (`research-lock.json`); its exporters need that runtime. */
+    const val PINNED_JAVA_MAJOR = 25
+
+    /** Where Horizon's own files (prepared resources, logs, the preparer root) live. */
+    fun home(context: Context): File = File(context.filesDir, "horizon")
+
+    /** Horizon's pinned Minecraft version, from the bundled `research-lock.json`. */
+    fun pinnedVersion(root: File): String? = runCatching {
+        org.json.JSONObject(File(root, "research-lock.json").readText(Charsets.UTF_8))
+            .getJSONObject("minecraft")
+            .getString("version")
+    }.getOrNull()
+
+    fun launch(
+        context: Context,
+        instance: LauncherInstance,
+        instanceManager: MinecraftInstanceManager,
+        logManager: EngineLogManager,
+        javaHome: String? = null,
+    ) {
+        // The client links AAudio, which exists only from Android 8.0 (API 26).
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.O) {
+            android.widget.Toast.makeText(
+                context,
+                R.string.horizon_requires_android_8,
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+        val home = home(context)
+        val resources = File(home, "resources")
+        val root = File(home, "root")
+        val logs = File(home, "logs")
+        val gameDir = instanceManager.gameDirFor(instance.id)
+        listOf(home, resources, logs, gameDir).forEach { it.mkdirs() }
+
+        // Horizon logs beside the Java engine's: `latest.log` for the native client's output and
+        // a `session-…-<instance>.log` the log thread mirrors it into. Starting with the details
+        // means the launcher's lines are not copied twice.
+        val logFile = HorizonLog.start(
+            logManager = logManager,
+            instanceName = instance.name,
+            details = listOf(
+                "[Horizon] Minecraft ${instance.mcVersion}",
+                "[Horizon] Root: ${root.absolutePath}",
+                "[Horizon] Resources: ${resources.absolutePath}",
+                "[Horizon] Game directory: ${gameDir.absolutePath}",
+                "[Horizon] Game log: ${File(home, "logs/latest.log").absolutePath}",
+                "[Horizon] Java: ${javaHome ?: "in-app default"}",
+            ),
+        )
+
+        // Extract the bundled preparer root on the first launch; it can take a moment, and the
+        // log session above already exists for it.
+        ensureRoot(context)
+
+        // The client's launch options (`--resources`, `--game-dir`, `--home`) and the rest of its
+        // environment. HorizonActivity runs in its own process, which does not inherit the
+        // launcher's setenv calls, so the values travel as extras and are applied there before
+        // super.onCreate starts the native glue thread.
+        val env = Bundle().apply {
+            putString("HORIZON_RESOURCES", resources.absolutePath)
+            putString("HORIZON_GAME_DIR", gameDir.absolutePath)
+            // `--home` holds the client's own `logs/` and `crash-reports/`; the launcher's log
+            // (`HORIZON_LOG_FILE`) is separate and lives with the Java engine's.
+            putString("HORIZON_HOME", home.absolutePath)
+            putString("HORIZON_LOG_FILE", logFile.absolutePath)
+            // horizon-prepare's inputs: the bundled root and the player's own Minecraft, which the
+            // launcher lays out like the official launcher (versions/, libraries/, assets/).
+            putString("HORIZON_PREPARE_ROOT", root.absolutePath)
+            putString("HORIZON_MINECRAFT_DIR", instanceManager.rootDir.absolutePath)
+            val serverJar = File(instanceManager.rootDir, "horizon-server-${instance.mcVersion}.jar")
+            if (serverJar.isFile) putString("HORIZON_SERVER_JAR", serverJar.absolutePath)
+            if (!javaHome.isNullOrBlank()) putString("HORIZON_JAVA_HOME", javaHome)
+            // The JRE's `java` links libc++_shared.so (in the app's native lib dir) with no rpath.
+            putString(
+                "LD_LIBRARY_PATH",
+                buildList {
+                    if (!javaHome.isNullOrBlank()) add(File(javaHome, "lib").absolutePath)
+                    add(context.applicationInfo.nativeLibraryDir)
+                }.joinToString(":"),
+            )
+            // One exporter JVM at a time: the first preparation runs the data generator and several
+            // exporters, and three JVMs at once can push the app's process out of memory on a
+            // phone. The loading screen makes the longer wait visible.
+            putString("HORIZON_PREPARE_JOBS", "1")
+            // The touch HUD writes into this ring; the client reads it and feeds the events to
+            // the running game. See HorizonInputRing and horizon-android's input reader.
+            val inputRing = File(home, "tmp/input.mmap")
+            // The file outlives a launch, and the reader starts at index 0: a leftover ring would
+            // replay the last session's whole history (look drags included) into the new game, as
+            // a burst at world load that freezes it. Start each launch from an empty ring.
+            runCatching { inputRing.delete() }
+            putString("HORIZON_INPUT_FILE", inputRing.absolutePath)
+            // winit has no monitor refresh rate on Android, so the F3 line printed "@0Hz". The
+            // display's real rate gives it the number the rest of the game already uses.
+            putString("HORIZON_REFRESH_MILLIHZ", displayRefreshMillihertz(context).toString())
+            // NativeActivity's glue thread is spawned from RUST_MIN_STACK; without this it gets
+            // Rust's default 2 MiB, too small for the guest (and JNI's stack check then fails on
+            // audio). HorizonActivity sets it too, before loading the library.
+            putString("RUST_MIN_STACK", (160L * 1024 * 1024).toString())
+        }
+
+        val intent = Intent().apply {
+            setClassName(context.packageName, HorizonActivity::class.java.name)
+            putExtra(HorizonActivity.EXTRA_ENV, env)
+            putExtra(HorizonActivity.EXTRA_LOG_FILE, logFile.absolutePath)
+        }
+        context.startActivityNoTransition(
+            intent = intent,
+            extraFlags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NO_ANIMATION,
+        )
+    }
+
+    /** The display's refresh rate in millihertz, which winit cannot report on Android. */
+    private fun displayRefreshMillihertz(context: Context): Int {
+        val hz = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                context.display?.refreshRate
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(WindowManager::class.java)?.defaultDisplay?.refreshRate
+            }
+        }.getOrNull()?.takeIf { it > 0f } ?: 60f
+        return (hz * 1000f).roundToInt()
+    }
+
+    /**
+     * The preparer's root: `research-lock.json` and the exporter sources, extracted from the
+     * `horizon-root.zip` asset the build stages (see app/build.gradle.kts). Extracted once, beside
+     * the app's files, where the client's in-process `horizon-prepare` reads it.
+     */
+    internal fun ensureRoot(context: Context): File {
+        val root = File(home(context), "root")
+        if (File(root, "research-lock.json").isFile) return root
+        root.mkdirs()
+        runCatching {
+            context.assets.open("horizon-root.zip").use { input ->
+                ZipInputStream(input).use { zip ->
+                    var entry = zip.nextEntry
+                    while (entry != null) {
+                        val target = File(root, entry.name)
+                        // Never write outside the root (a malicious or malformed zip).
+                        if (target.canonicalPath.startsWith(root.canonicalPath + File.separator)) {
+                            if (entry.isDirectory) {
+                                target.mkdirs()
+                            } else {
+                                target.parentFile?.mkdirs()
+                                target.outputStream().use { zip.copyTo(it) }
+                            }
+                        }
+                        entry = zip.nextEntry
+                    }
+                }
+            }
+        }
+        return root
+    }
+}
